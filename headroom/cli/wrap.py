@@ -3327,14 +3327,47 @@ _CODEX_EMBEDDED_MODE_NOTE = (
     "run `headroom init codex` (or `headroom init -g codex`) once, then start `codex` directly."
 )
 
+_CODEX_PREVIOUS_PROVIDER_RE = re.compile(
+    r'(?m)^[ \t]*model_provider[ \t]*=[ \t]*"headroom"[ \t]*#[ \t]*was:[ \t]*'
+    r"(?P<was>[^\r\n#]+?)[ \t]*(?:#.*)?$"
+)
+
+
+def _codex_headroom_local_upstream(url: str) -> bool:
+    """True for a base URL pointing at Headroom's own loopback proxy.
+
+    Mirrors the exclusion in :func:`_codex_custom_provider_base_urls`: a
+    provider table carrying one is a Headroom leftover, never a real upstream
+    to forward to. Sending it back as ``X-Headroom-Base-Url`` makes the proxy
+    reject its own address with HTTP 400.
+    """
+    return url.strip().rstrip("/").startswith(("http://127.0.0.1", "http://localhost"))
+
+
+def _codex_previous_model_provider(content: str) -> str | None:
+    """Return ``<orig>`` from ``model_provider = "headroom"  # was: <orig>``."""
+    match = _CODEX_PREVIOUS_PROVIDER_RE.search(content)
+    if match is None:
+        return None
+    previous = match.group("was").strip().strip("\"'")
+    return previous or None
+
 
 def _codex_session_launch_settings(
     *, port: int, codex_args: tuple[str, ...], environ: dict[str, str]
 ) -> tuple[tuple[str, ...], dict[str, str], list[str]]:
-    """Build process-local routing while preserving the selected provider id."""
+    """Build process-local routing while preserving the selected provider id.
+
+    A config already routed through Headroom (``headroom init codex`` /
+    persistent wrap) names ``headroom`` as its provider, whose ``base_url`` is
+    Headroom's own loopback proxy. That is never a custom upstream to preserve:
+    route it process-locally to this session's proxy URL instead, or recover
+    the real provider from the ``# was:`` comment a prior wrap left behind.
+    """
     config_file, _ = _codex_config_paths()
+    config_text = _read_text(config_file) if config_file.exists() else ""
     try:
-        config = loads_codex_config(_read_text(config_file)) if config_file.exists() else {}
+        config = loads_codex_config(config_text) if config_text else {}
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise click.ClickException(
             f"could not read Codex config for session routing: {exc}"
@@ -3343,12 +3376,33 @@ def _codex_session_launch_settings(
     profile_name = _codex_profile_from_args(codex_args)
     profiles = config.get("profiles", {})
     profile = profiles.get(profile_name, {}) if profile_name and isinstance(profiles, dict) else {}
-    provider = _codex_model_provider_from_args(codex_args) or (
+    arg_provider = _codex_model_provider_from_args(codex_args)
+    profile_provider = (
         profile.get("model_provider")
         if isinstance(profile, dict) and profile.get("model_provider")
-        else config.get("model_provider", "openai")
+        else None
     )
+    provider = arg_provider or profile_provider or config.get("model_provider", "openai")
     provider = str(provider)
+
+    providers = config.get("model_providers", {})
+    recovered_from: str | None = None
+    if provider == "headroom" and arg_provider is None and profile_provider is None:
+        previous = _codex_previous_model_provider(config_text)
+        if previous and previous != provider:
+            previous_config = providers.get(previous) if isinstance(providers, dict) else None
+            if previous == "openai":
+                recovered_from = previous
+            elif isinstance(previous_config, dict):
+                previous_upstream = previous_config.get("base_url")
+                if (
+                    isinstance(previous_upstream, str)
+                    and previous_upstream.strip()
+                    and not _codex_headroom_local_upstream(previous_upstream)
+                ):
+                    recovered_from = previous
+        if recovered_from is not None:
+            provider = recovered_from
 
     project = _project_name_from_cwd()
     proxy_url = _with_project_prefix(f"http://127.0.0.1:{port}/v1", project)
@@ -3357,10 +3411,26 @@ def _codex_session_launch_settings(
     display = [f"OPENAI_BASE_URL={proxy_url}"]
     env["OPENAI_BASE_URL"] = proxy_url
 
+    if recovered_from is not None:
+        # The config still selects ``headroom`` at the top level; point Codex
+        # back at the provider the user actually configured.
+        overrides.append(f"model_provider={_codex_toml_value(provider)}")
+
     if provider == "openai":
         overrides.append(f"openai_base_url={_codex_toml_value(proxy_url)}")
+    elif provider == "headroom":
+        # Headroom's own provider (from init codex or a persistent wrap). Keep
+        # the provider id and the proxy's auth/websocket settings, but route it
+        # to this session's URL and never export a loopback upstream header.
+        prefix = ("model_providers", provider)
+        overrides.extend(
+            (
+                f"openai_base_url={_codex_toml_value(proxy_url)}",
+                f"{_codex_dotted_key(*prefix, 'base_url')}={_codex_toml_value(proxy_url)}",
+                f"{_codex_dotted_key(*prefix, 'supports_websockets')}=true",
+            )
+        )
     else:
-        providers = config.get("model_providers", {})
         provider_config = providers.get(provider) if isinstance(providers, dict) else None
         if not isinstance(provider_config, dict):
             raise click.ClickException(
@@ -3378,12 +3448,13 @@ def _codex_session_launch_settings(
                 f"{_codex_dotted_key(*prefix, 'supports_websockets')}=true",
             )
         )
-        env[_UPSTREAM_BASE_URL_ENV_VAR] = upstream.rstrip("/")
-        display.append(f"{_UPSTREAM_BASE_URL_ENV_VAR}={upstream.rstrip('/')}")
-        overrides.append(
-            f"{_codex_dotted_key(*prefix, 'env_http_headers', _UPSTREAM_BASE_URL_HEADER_NAME)}="
-            f"{_codex_toml_value(_UPSTREAM_BASE_URL_ENV_VAR)}"
-        )
+        if not _codex_headroom_local_upstream(upstream):
+            env[_UPSTREAM_BASE_URL_ENV_VAR] = upstream.rstrip("/")
+            display.append(f"{_UPSTREAM_BASE_URL_ENV_VAR}={upstream.rstrip('/')}")
+            overrides.append(
+                f"{_codex_dotted_key(*prefix, 'env_http_headers', _UPSTREAM_BASE_URL_HEADER_NAME)}="
+                f"{_codex_toml_value(_UPSTREAM_BASE_URL_ENV_VAR)}"
+            )
 
     if project and "HEADROOM_PROJECT" not in env:
         env["HEADROOM_PROJECT"] = project
@@ -3783,7 +3854,7 @@ def _codex_custom_provider_base_urls(content: str) -> dict[str, str]:
         if not base_match:
             continue
         url = base_match.group("url").strip().rstrip("/")
-        if not url or url.startswith(("http://127.0.0.1", "http://localhost")):
+        if not url or _codex_headroom_local_upstream(url):
             continue
         tables[name] = url
     return tables
