@@ -164,8 +164,19 @@ class CompressionMiddleware(CompressBackend):
                         result.get("compression_ratio", 0) * 100,
                     )
 
-        except (json.JSONDecodeError, TypeError, KeyError) as e:
-            logger.debug("Headroom middleware: skipping non-JSON request: %s", e)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            # Not a chat request body (malformed or non-UTF-8 JSON, a JSON
+            # scalar/array, or a non-dict compression reply): forward it as-is.
+            logger.debug("Headroom middleware: skipping non-chat request: %s", e)
+        except Exception as e:
+            # A failed compression must never fail the caller's request. This
+            # includes cloud outages (connect/timeout/HTTP errors); the same
+            # outage arriving as a non-200 already passes through. BaseException
+            # is deliberately not caught, so OfflineEgressBlocked stays loud.
+            logger.warning(
+                "Headroom middleware: compression failed (%s); forwarding request uncompressed",
+                type(e).__name__,
+            )
 
         # Create a new receive that returns the (possibly modified) body
         body_sent = False
