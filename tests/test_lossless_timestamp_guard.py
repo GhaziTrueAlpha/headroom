@@ -39,6 +39,35 @@ def _ruby_logger_log() -> str:
     )
 
 
+def _apache_error_log() -> str:
+    """Apache httpd error log lines, including ``[ctime]`` in brackets."""
+    return "\n".join(
+        f"[Wed Sep 02 14:{m:02d}:{s:02d}.123456 2026] [core:error] [pid 3570:tid 4328] "
+        f"[client 10.0.0.7:51{m:02d}] AH00128: File does not exist: /var/www/html/item{m}-{s}"
+        for m in range(60)
+        for s in (0, 30)
+    )
+
+
+def _ctime_log() -> str:
+    """Plain ``ctime`` / ``date`` output: weekday, month, day, clock, year."""
+    return "\n".join(
+        f"Wed Sep {1 + m % 28:2d} 14:{m:02d}:{s:02d} 2026 worker {m}-{s} started"
+        for m in range(60)
+        for s in (0, 30)
+    )
+
+
+def _tomcat_catalina_log() -> str:
+    """Tomcat ``catalina.out`` OneLineFormatter rows."""
+    return "\n".join(
+        f"02-Sep-2026 14:{m:02d}:{s:02d}.123 SEVERE [http-nio-8080-exec-{m}] "
+        f"org.apache.catalina.core.StandardWrapperValve.invoke Servlet.service() failed {m}-{s}"
+        for m in range(60)
+        for s in (0, 30)
+    )
+
+
 _LONGEST_HOST = ".".join(["h" * 63] * 3 + ["h" * 61])  # 253 chars, the DNS maximum
 
 
@@ -70,6 +99,9 @@ _LONGEST_HOST = ".".join(["h" * 63] * 3 + ["h" * 61])  # 253 chars, the DNS maxi
             for m in range(60)
         ),
         _ruby_logger_log(),
+        _apache_error_log(),
+        _ctime_log(),
+        _tomcat_catalina_log(),
     ],
     ids=[
         "iso-datetime",
@@ -82,10 +114,16 @@ _LONGEST_HOST = ".".join(["h" * 63] * 3 + ["h" * 61])  # 253 chars, the DNS maxi
         "access-log",
         "access-log-longest-host",
         "ruby-logger",
+        "apache-error",
+        "ctime",
+        "tomcat-catalina",
     ],
 )
 def test_timestamped_logs_are_never_folded(sample: str) -> None:
     assert compact_lossless(sample, "search") == sample
+    # The raw heading fold is what compact_lossless would pick if it shrank the
+    # text; pin it directly too so a size coincidence cannot hide a regression.
+    assert search_heading(sample, clocks=True) == sample
 
 
 @pytest.mark.parametrize(
@@ -96,8 +134,26 @@ def test_timestamped_logs_are_never_folded(sample: str) -> None:
         ("logs/controller.log", "E0902 14:30:{s:02d}.000000       1 reflector.go:100] list failed"),
         ("/var/log/nginx/access.log", '10.0.0.7 - - [02/Sep/2026:14:30:{s:02d} +0000] "GET /" 500'),
         ("log/production.log", "I, [2026-09-02T14:30:{s:02d}.000000 #1]  INFO -- : 200 OK"),
+        (
+            "/var/log/apache2/error.log",
+            "[Wed Sep 02 14:30:{s:02d}.123456 2026] [core:error] [pid 1:tid 2] AH00128: missing",
+        ),
+        ("logs/worker.log", "Wed Sep  2 14:30:{s:02d} 2026 worker started"),
+        (
+            "/var/log/tomcat/catalina.out",
+            "02-Sep-2026 14:30:{s:02d}.123 SEVERE [http-nio-8080-exec-1] invoke failed",
+        ),
     ],
-    ids=["go-log", "nginx-error", "klog", "access-log", "ruby-logger"],
+    ids=[
+        "go-log",
+        "nginx-error",
+        "klog",
+        "access-log",
+        "ruby-logger",
+        "apache-error",
+        "ctime",
+        "tomcat-catalina",
+    ],
 )
 def test_grep_rows_over_those_logs_still_fold(path: str, row: str) -> None:
     """``grep -n`` output starts with the file path, so it is not a log row."""
