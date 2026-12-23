@@ -159,11 +159,60 @@ def test_configure_refuses_malformed_and_unmanaged_override(tmp_path: Path) -> N
         "{broken",
         '{"github.copilot.advanced.debug.overrideProxyUrl":"http://other"}',
         '{"github.copilot.advanced.debug.overrideCapiUrl":"http://other"}',
+        '{"github.copilot.advanced.debug.overrideAuthType":"token"}',
     ):
         path.write_text(original, encoding="utf-8")
         with pytest.raises(click.ClickException, match="did not overwrite|refusing"):
             configure_vscode_proxy_settings(path, "http://127.0.0.1:8787")
         assert path.read_text(encoding="utf-8") == original
+
+
+def test_configure_ignores_override_key_names_in_ignored_settings(tmp_path: Path) -> None:
+    """#5211: key names listed for Settings Sync are not active overrides."""
+    path = tmp_path / "settings.json"
+    original = (
+        "{\n"
+        '\t"editor.fontSize": 15,\n'
+        '\t"settingsSync.ignoredSettings": [\n'
+        '\t\t"github.copilot.advanced.debug.overrideProxyUrl",\n'
+        '\t\t"github.copilot.advanced.debug.overrideCapiUrl"\n'
+        "\t]\n"
+        "}\n"
+    )
+    path.write_text(original, encoding="utf-8")
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+
+    settings = _live_settings(path)
+    assert settings["editor.fontSize"] == 15
+    assert settings["settingsSync.ignoredSettings"] == [
+        "github.copilot.advanced.debug.overrideProxyUrl",
+        "github.copilot.advanced.debug.overrideCapiUrl",
+    ]
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8787"
+    assert settings["github.copilot.advanced.debug.overrideCapiUrl"] == "http://127.0.0.1:8787"
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_configure_ignores_commented_out_override(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    original = (
+        "{\n"
+        '\t// "github.copilot.advanced.debug.overrideProxyUrl": "http://other",\n'
+        '\t"editor.fontSize": 15\n'
+        "}\n"
+    )
+    path.write_text(original, encoding="utf-8")
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+
+    configured = path.read_text(encoding="utf-8")
+    assert '// "github.copilot.advanced.debug.overrideProxyUrl": "http://other",' in configured
+    settings = _live_settings(path)
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8787"
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_text(encoding="utf-8") == original
 
 
 @pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf"])

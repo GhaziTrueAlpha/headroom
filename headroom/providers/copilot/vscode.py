@@ -189,17 +189,20 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = _read_settings(path) if path.exists() else "{}\n"
-    _validate_settings(raw, path)
+    user_settings = _validate_settings(raw, path)
     had_managed_block = _MARKER_START in raw or _MARKER_END in raw
     if had_managed_block:
         remove_vscode_proxy_settings(path)
         raw = _read_settings(path)
-    elif _PROXY_KEY in raw or _CAPI_KEY in raw or _AUTH_KEY in raw:
+        user_settings = _validate_settings(raw, path)
+    elif any(key in user_settings for key in (_PROXY_KEY, _CAPI_KEY, _AUTH_KEY)):
+        # Inspect the parsed live keys, not the raw text: a key name inside
+        # `settingsSync.ignoredSettings` or a commented-out line is not an
+        # active override and must not block configuration (#5211).
         raise click.ClickException(
             f"{path} already configures a Copilot endpoint override outside Headroom's "
             "managed block; refusing to replace it. Remove it or use --no-configure."
         )
-    user_settings = _validate_settings(raw, path)
     managed: dict[str, object] = {_PROXY_KEY: proxy_url, _CAPI_KEY: proxy_url}
     managed.update(
         {key: value for key, value in LOCAL_HARNESS_SETTINGS.items() if key not in user_settings}
